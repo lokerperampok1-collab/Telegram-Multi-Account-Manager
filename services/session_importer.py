@@ -275,8 +275,24 @@ def _read_zip_entry(zf, name: str, pwd_bytes: Optional[bytes]) -> bytes:
     return zf.read(name)
 
 
-def extract_sessions_from_zip(zip_bytes: bytes, zip_password: Optional[str] = None) -> List[Tuple[str, str]]:
-    """Extracts all .session, .txt, .json, and Nicegram tgnet.dat files found inside a ZIP archive (supports AES/ZipCrypto)."""
+_MAX_ARCHIVE_DEPTH = 3
+
+
+def _dedup_extracted(entries: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Deduplicates extracted (label, session_string) pairs preserving first-seen order."""
+    seen = set()
+    unique: List[Tuple[str, str]] = []
+    for label, s in entries:
+        if s and s not in seen:
+            seen.add(s)
+            unique.append((label, s))
+    return unique
+
+
+def extract_sessions_from_zip(zip_bytes: bytes, zip_password: Optional[str] = None, _depth: int = 0) -> List[Tuple[str, str]]:
+    """Extracts all .session, .txt, .json, nested .zip/.rar, and Nicegram tgnet.dat files inside a ZIP archive (supports AES/ZipCrypto)."""
+    if _depth > _MAX_ARCHIVE_DEPTH:
+        return []
     extracted = []
     pwd_bytes = zip_password.encode('utf-8') if zip_password else None
     zip_cls = pyzipper.AESZipFile if pyzipper is not None else zipfile.ZipFile
@@ -318,12 +334,20 @@ def extract_sessions_from_zip(zip_bytes: bytes, zip_password: Optional[str] = No
                     except Exception as e:
                         logger.warning(f"Error reading Nicegram tgnet from zip ({name}): {e}")
 
-            # Second, handle standard .session, .txt, and .json
+            session_stems_by_dir = {}
+            for name in namelist:
+                if name.endswith('/') or '__MACOSX' in name or name.startswith('.'):
+                    continue
+                if name.lower().endswith('.session'):
+                    pdir = os.path.dirname(name)
+                    stem = os.path.splitext(os.path.basename(name))[0].lower()
+                    session_stems_by_dir.setdefault(pdir, set()).add(stem)
+
+            # Second, handle .session, nested archives, .txt, and .json
             for name in namelist:
                 if name.endswith('/') or '__MACOSX' in name or name.startswith('.'):
                     continue
                 parent_dir = os.path.dirname(name)
-                # If this file is part of an already processed Nicegram folder, skip it
                 if parent_dir in nicegram_folders:
                     continue
 
@@ -338,7 +362,13 @@ def extract_sessions_from_zip(zip_bytes: bytes, zip_password: Optional[str] = No
                     s = extract_string_from_session_bytes(file_bytes)
                     if s:
                         extracted.append((clean_name, s))
-                elif lower_name.endswith(('.txt', '.json')):
+                elif lower_name.endswith('.zip') and _depth < _MAX_ARCHIVE_DEPTH:
+                    extracted.extend(extract_sessions_from_zip(file_bytes, zip_password=zip_password, _depth=_depth + 1))
+                elif lower_name.endswith('.rar') and _depth < _MAX_ARCHIVE_DEPTH:
+                    extracted.extend(extract_sessions_from_rar(file_bytes, rar_password=zip_password, _depth=_depth + 1))
+                elif lower_name.endswith(('.txt', '.json')) and clean_name.lower() != '2fa.txt':
+                    if lower_name.endswith('.json') and os.path.splitext(clean_name.lower())[0] in session_stems_by_dir.get(parent_dir, set()):
+                        continue
                     try:
                         text = file_bytes.decode('utf-8', errors='ignore')
                         sessions = extract_strings_from_text(text)
@@ -349,14 +379,12 @@ def extract_sessions_from_zip(zip_bytes: bytes, zip_password: Optional[str] = No
                         pass
     except Exception as e:
         logger.warning(f"Error parsing ZIP session archive: {e}")
-    return extracted
+    return _dedup_extracted(extracted)
 
 
 def _extract_rar_with_cli(rar_path: str, out_dir: str, rar_password: Optional[str] = None) -> bool:
-    """Attempts to extract a .rar archive using tar (Windows bsdtar / libarchive), 7z, or unrar."""
+    """Attempts to extract a .rar archive using 7z, unrar, or tar (7z/unrar prioritized for full RAR5 support)."""
     commands = []
-    if not rar_password and shutil.which("tar"):
-        commands.append(["tar", "-xf", rar_path, "-C", out_dir])
 
     seven_z = shutil.which("7z")
     if not seven_z and os.name == "nt":
@@ -370,22 +398,27 @@ def _extract_rar_with_cli(rar_path: str, out_dir: str, rar_password: Optional[st
                 break
     if seven_z:
         cmd = [seven_z, "x", "-y", f"-o{out_dir}"]
-        if rar_password:
-            cmd.append(f"-p{rar_password}")
-        else:
-            cmd.append("-p-")
+        cmd.append(f"-p{rar_password}" if rar_password else "-p-")
         cmd.append(rar_path)
         commands.append(cmd)
 
     unrar_bin = shutil.which("unrar")
+    if not unrar_bin and os.name == "nt":
+        for cand in (
+            r"C:\Program Files\WinRAR\UnRAR.exe",
+            r"C:\Program Files (x86)\WinRAR\UnRAR.exe",
+        ):
+            if os.path.isfile(cand):
+                unrar_bin = cand
+                break
     if unrar_bin:
         cmd = [unrar_bin, "x", "-y"]
-        if rar_password:
-            cmd.append(f"-p{rar_password}")
-        else:
-            cmd.append("-p-")
+        cmd.append(f"-p{rar_password}" if rar_password else "-p-")
         cmd.extend([rar_path, out_dir])
         commands.append(cmd)
+
+    if not rar_password and shutil.which("tar"):
+        commands.append(["tar", "-xf", rar_path, "-C", out_dir])
 
     for cmd in commands:
         try:
@@ -397,8 +430,10 @@ def _extract_rar_with_cli(rar_path: str, out_dir: str, rar_password: Optional[st
     return False
 
 
-def extract_sessions_from_rar(rar_bytes: bytes, rar_password: Optional[str] = None) -> List[Tuple[str, str]]:
-    """Extracts .session, Nicegram tgnet.dat, and StringSession .txt/.json files from a RAR archive."""
+def extract_sessions_from_rar(rar_bytes: bytes, rar_password: Optional[str] = None, _depth: int = 0) -> List[Tuple[str, str]]:
+    """Extracts .session, Nicegram tgnet.dat, nested .zip/.rar, and StringSession .txt/.json files from a RAR archive."""
+    if _depth > _MAX_ARCHIVE_DEPTH:
+        return []
     extracted: List[Tuple[str, str]] = []
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -457,6 +492,18 @@ def extract_sessions_from_rar(rar_bytes: bytes, rar_password: Optional[str] = No
                             extracted.append((fn, s))
                     except Exception:
                         pass
+                elif lower_fn.endswith(".zip") and _depth < _MAX_ARCHIVE_DEPTH:
+                    try:
+                        with open(fp, "rb") as f:
+                            extracted.extend(extract_sessions_from_zip(f.read(), zip_password=rar_password, _depth=_depth + 1))
+                    except Exception:
+                        pass
+                elif lower_fn.endswith(".rar") and _depth < _MAX_ARCHIVE_DEPTH:
+                    try:
+                        with open(fp, "rb") as f:
+                            extracted.extend(extract_sessions_from_rar(f.read(), rar_password=rar_password, _depth=_depth + 1))
+                    except Exception:
+                        pass
                 elif lower_fn.endswith((".txt", ".json")) and lower_fn != "2fa.txt":
                     if lower_fn.endswith(".json") and os.path.splitext(lower_fn)[0] in session_stems_by_dir.get(parent_dir, set()):
                         continue
@@ -471,7 +518,7 @@ def extract_sessions_from_rar(rar_bytes: bytes, rar_password: Optional[str] = No
                         pass
     except Exception as e:
         logger.warning(f"Error parsing RAR session archive: {e}")
-    return extracted
+    return _dedup_extracted(extracted)
 
 
 def extract_sessions_from_file(filename: str, file_bytes: bytes, zip_password: Optional[str] = None) -> List[Tuple[str, str]]:
