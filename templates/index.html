@@ -2056,11 +2056,49 @@ Halo semuanya, selamat beraktivitas ya</textarea>
     </div>
   </div>
 
+  <!-- Modal: Cek 2FA Massal (Custom Password Input) -->
+  <div id="check-2fa-modal" class="modal-overlay" style="display: none;">
+    <div class="modal-card glass-panel" style="max-width: 500px;">
+      <div class="modal-header">
+        <div class="modal-title-wrap">
+          <div class="modal-icon-badge">🔒</div>
+          <div>
+            <h3 class="modal-title">Cek 2FA Semua Akun</h3>
+            <p class="modal-subtitle" id="check-2fa-modal-subtitle">Masukkan sandi 2FA yang ingin dicek pada akun</p>
+          </div>
+        </div>
+        <button class="modal-close-btn" id="check-2fa-modal-close" title="Tutup Modal">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="form-group" style="margin-bottom: 12px;">
+          <label class="form-label" for="check-2fa-custom-input">Daftar Sandi 2FA yang Ingin Dicek (Opsional)</label>
+          <textarea id="check-2fa-custom-input" class="form-textarea" rows="4" placeholder="Masukkan 1 atau beberapa sandi 2FA (pisahkan baris baru atau koma)&#10;Contoh:&#10;171819&#10;id2026, sandi_lain" style="font-family: 'JetBrains Mono', monospace; font-size: 0.85rem;"></textarea>
+          <div class="form-help">Sandi yang Anda masukkan di sini akan dicoba <strong>pertama</strong> pada setiap akun yang diperiksa.</div>
+        </div>
+
+        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 0.84rem; color: var(--text-primary); margin-bottom: 16px; padding: 10px 12px; background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: var(--radius-sm);">
+          <input type="checkbox" id="check-2fa-include-defaults" checked style="width: 16px; height: 16px; accent-color: var(--accent-cyan);">
+          <span>Juga coba sandi tersimpan &amp; default (<code>0707</code>, <code>26</code>, <code>7</code>, <code>466</code>) jika sandi di atas tidak cocok</span>
+        </label>
+
+        <div style="display: flex; gap: 10px;">
+          <button type="button" class="btn btn-primary" style="flex: 1;" id="check-2fa-modal-submit-btn">
+            <span>🔍 Mulai Cek 2FA</span>
+          </button>
+          <button type="button" class="btn btn-secondary" id="check-2fa-modal-cancel-btn">
+            <span>Batal</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-container"></div>
 
   <!-- Scripts -->
   <script src="/static/js/app.js?v=20261206"></script>
-  <script src="/static/js/accounts.js?v=20261206"></script>
+  <script src="/static/js/accounts.js?v=20261206b"></script>
   <script src="/static/js/telegram-login.js?v=20261128"></script>
   <script src="/static/js/transfer.js?v=20261113"></script>
 </body>

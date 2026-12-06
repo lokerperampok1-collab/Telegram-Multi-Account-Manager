@@ -857,7 +857,75 @@ async function checkAccount2FA(accountId) {
   }
 }
 
+function parseCustom2faInput(rawText) {
+  if (!rawText) return [];
+  const seen = new Set();
+  const out = [];
+  rawText.split(/[\r\n,]+/).forEach(part => {
+    const clean = part.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  });
+  return out;
+}
+
+function openCheck2FAModal() {
+  const isFiltered = hasActiveAccountFilter();
+  const count = accountPagination.total || 0;
+
+  if (isFiltered && count === 0) {
+    showToast('Tidak ada akun yang cocok dengan filter saat ini', 'warning');
+    return;
+  }
+
+  const modal = document.getElementById('check-2fa-modal');
+  const subtitle = document.getElementById('check-2fa-modal-subtitle');
+  const inputEl = document.getElementById('check-2fa-custom-input');
+  const includeDefEl = document.getElementById('check-2fa-include-defaults');
+
+  if (!modal) {
+    executeCheckAllAccounts2FA([], true);
+    return;
+  }
+
+  if (subtitle) {
+    subtitle.textContent = isFiltered
+      ? `Target: ${count} akun terfilter saat ini`
+      : `Target: semua akun (${count} akun)`;
+  }
+
+  if (inputEl) {
+    const saved = localStorage.getItem('last_check_2fa_passwords');
+    if (saved !== null) inputEl.value = saved;
+  }
+  if (includeDefEl) {
+    const savedDef = localStorage.getItem('last_check_2fa_include_defaults');
+    includeDefEl.checked = savedDef === null ? true : savedDef === '1';
+  }
+
+  modal.style.display = 'flex';
+  modal.classList.add('active');
+  if (inputEl) {
+    setTimeout(() => inputEl.focus(), 60);
+  }
+}
+
+function closeCheck2FAModal() {
+  const modal = document.getElementById('check-2fa-modal');
+  if (modal) {
+    modal.classList.remove('active');
+    modal.style.display = 'none';
+  }
+}
+
 async function checkAllAccounts2FA() {
+  openCheck2FAModal();
+}
+window.checkAllAccounts2FA = checkAllAccounts2FA;
+
+async function executeCheckAllAccounts2FA(customPasswords = [], includeDefaults = true) {
   const btn = document.getElementById('check-all-2fa-btn');
   const isFiltered = hasActiveAccountFilter();
   const count = accountPagination.total || 0;
@@ -876,14 +944,22 @@ async function checkAllAccounts2FA() {
   if (window.OperationManager) {
     window.OperationManager.setRunning(`Cek 2FA (${targetLabel})`, 'accounts-cancel-btn');
   }
+
+  const customHint = customPasswords.length > 0
+    ? `sandi: ${customPasswords.slice(0, 3).join(', ')}${customPasswords.length > 3 ? ` (+${customPasswords.length - 3} lainnya)` : ''}`
+    : 'default 0707 / 26 / 7 / 466';
   showToast(
-    isFiltered 
-      ? `Memeriksa 2FA untuk ${count} akun terfilter...` 
-      : 'Memeriksa 2FA akun (mencocokkan 0707 / 7)...', 
+    isFiltered
+      ? `Memeriksa 2FA untuk ${count} akun terfilter (${customHint})...`
+      : `Memeriksa 2FA semua akun (${customHint})...`,
     'info'
   );
 
-  const payload = getActiveAccountFilterPayload();
+  const payload = {
+    ...getActiveAccountFilterPayload(),
+    passwords: customPasswords,
+    include_defaults: includeDefaults
+  };
 
   try {
     const res = await fetch('/api/accounts/check-2fa-all', {
@@ -891,7 +967,11 @@ async function checkAllAccounts2FA() {
       headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-    const data = await res.json();
+    const rawText = await res.text();
+    let data = {};
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch (_) {}
 
     if (res.ok && data.results) {
       let countMatched = 0;
@@ -900,27 +980,37 @@ async function checkAllAccounts2FA() {
       let countNo2fa = 0;
 
       data.results.forEach(r => {
+        if (r.status === 'success') {
+          if (r.twofa_password) countMatched++;
+          else if (r.twofa_status === 'reset_pending') countReset++;
+          else if (r.twofa_status === 'mismatch') countMismatch++;
+          else if (!r.has_2fa) countNo2fa++;
+        }
+
         const badge = document.getElementById(`twofa-badge-${r.account_id}`);
         if (badge) {
           if (r.status === 'success') {
             badge.innerHTML = get2FaBadgeHtml(r);
-            if (r.twofa_password) countMatched++;
-            else if (r.twofa_status === 'reset_pending') countReset++;
-            else if (r.twofa_status === 'mismatch') countMismatch++;
-            else if (!r.has_2fa) countNo2fa++;
           } else if (r.status === 'cancelled') {
             badge.innerHTML = '<span style="color: var(--accent-amber);">⛔ Dibatalkan</span>';
           } else {
             badge.innerHTML = '<span style="color: var(--accent-rose);" title="' + escapeHtml(r.message || 'Gagal cek') + '">⚠️ Gagal</span>';
           }
         }
+
+        if (r.status === 'success' && (r.email_status !== undefined || r.has_email !== undefined)) {
+          const emailBadge = document.getElementById(`email-badge-${r.account_id}`);
+          if (emailBadge) {
+            emailBadge.innerHTML = getEmailBadgeHtml(r);
+          }
+        }
       });
-      showToast(`Pengecekan selesai (${data.results.length} akun): ${countMatched} cocok, ${countMismatch} bukan 0707/7, ${countReset} reset 7 hari, ${countNo2fa} tanpa 2FA`, 'success');
+      showToast(`Pengecekan selesai (${data.results.length} akun): ${countMatched} cocok, ${countMismatch} tidak cocok, ${countReset} reset 7 hari, ${countNo2fa} tanpa 2FA`, 'success');
       if (accountPagination.twofa && accountPagination.twofa !== 'all') {
         loadAccounts();
       }
     } else {
-      showToast(data.detail || 'Gagal memeriksa status 2FA', 'error');
+      showToast(data.detail || `Gagal memeriksa status 2FA (HTTP ${res.status})`, 'error');
     }
   } catch (e) {
     showToast('Koneksi server gagal', 'error');
@@ -1539,6 +1629,44 @@ document.addEventListener('DOMContentLoaded', () => {
   const checkAll2faBtn = document.getElementById('check-all-2fa-btn');
   if (checkAll2faBtn) {
     checkAll2faBtn.addEventListener('click', checkAllAccounts2FA);
+  }
+
+  // Check 2FA Modal handlers
+  const check2faModal = document.getElementById('check-2fa-modal');
+  const check2faModalClose = document.getElementById('check-2fa-modal-close');
+  const check2faModalCancel = document.getElementById('check-2fa-modal-cancel-btn');
+  const check2faModalSubmit = document.getElementById('check-2fa-modal-submit-btn');
+
+  if (check2faModalClose) {
+    check2faModalClose.addEventListener('click', closeCheck2FAModal);
+  }
+  if (check2faModalCancel) {
+    check2faModalCancel.addEventListener('click', closeCheck2FAModal);
+  }
+  if (check2faModal) {
+    check2faModal.addEventListener('click', (e) => {
+      if (e.target === check2faModal) closeCheck2FAModal();
+    });
+  }
+  if (check2faModalSubmit) {
+    check2faModalSubmit.addEventListener('click', () => {
+      const inputEl = document.getElementById('check-2fa-custom-input');
+      const includeDefEl = document.getElementById('check-2fa-include-defaults');
+      const rawVal = inputEl ? inputEl.value : '';
+      const passwords = parseCustom2faInput(rawVal);
+      const includeDefaults = includeDefEl ? includeDefEl.checked : true;
+
+      if (!includeDefaults && passwords.length === 0) {
+        showToast('Masukkan minimal 1 sandi 2FA atau aktifkan opsi sandi default', 'warning');
+        if (inputEl) inputEl.focus();
+        return;
+      }
+
+      localStorage.setItem('last_check_2fa_passwords', rawVal);
+      localStorage.setItem('last_check_2fa_include_defaults', includeDefaults ? '1' : '0');
+      closeCheck2FAModal();
+      executeCheckAllAccounts2FA(passwords, includeDefaults);
+    });
   }
 
   const checkAllEmailBtn = document.getElementById('check-all-email-btn');

@@ -2097,7 +2097,33 @@ class ClientManager:
 
         return False, None, "no_email", "Tidak ada email / surel terpasang"
 
-    async def check_account_2fa(self, account_id: int, user_id: int, custom_password: Optional[str] = None) -> dict:
+    @staticmethod
+    def _parse_2fa_passwords(raw: Optional[str] = None, extra_list: Optional[list[str]] = None) -> list[str]:
+        """Parses one or many 2FA passwords from list and/or comma/newline-separated string, preserving order."""
+        parsed: list[str] = []
+        if extra_list:
+            for item in extra_list:
+                if item is None:
+                    continue
+                for part in re.split(r"[\r\n,]+", str(item)):
+                    val = part.strip()
+                    if val and val not in parsed:
+                        parsed.append(val)
+        if raw:
+            for part in re.split(r"[\r\n,]+", str(raw)):
+                val = part.strip()
+                if val and val not in parsed:
+                    parsed.append(val)
+        return parsed
+
+    async def check_account_2fa(
+        self,
+        account_id: int,
+        user_id: int,
+        custom_password: Optional[str] = None,
+        custom_passwords: Optional[list[str]] = None,
+        include_defaults: bool = True,
+    ) -> dict:
         """Queries Telegram to check if Two-Step Verification (2FA) is enabled, verifies saved/known passwords, and retrieves hint."""
         account = await TelegramAccountModel.get_by_id(account_id, user_id)
         if not account:
@@ -2160,29 +2186,28 @@ class ClientManager:
                 }
 
             # Build candidate passwords:
-            # 1. Explicit custom password (if provided)
-            # 2. Password saved when logging in / adding account (twofa_password in DB)
-            # 3. Standard templates: "0707", "26", "7"
-            # 4. Any other distinct 2FA passwords saved across this user's accounts
-            candidates = []
-            if custom_password and custom_password.strip():
-                candidates.append(custom_password.strip())
+            # 1. Explicit custom password(s) (if provided)
+            # 2. If include_defaults (or no custom passwords): saved DB password, defaults (0707/26/7/466), and user's known passwords
+            custom_list = self._parse_2fa_passwords(custom_password, custom_passwords)
+            candidates = list(custom_list)
 
-            saved_pwd = account.get("twofa_password")
-            if saved_pwd and str(saved_pwd) not in candidates:
-                candidates.append(str(saved_pwd))
+            if include_defaults or not candidates:
+                saved_pwd = account.get("twofa_password")
+                if saved_pwd and str(saved_pwd) not in candidates:
+                    candidates.append(str(saved_pwd))
 
-            for default_cand in ["0707", "26", "7"]:
-                if default_cand not in candidates:
-                    candidates.append(default_cand)
+                for default_cand in ["0707", "26", "7", "466"]:
+                    if default_cand not in candidates:
+                        candidates.append(default_cand)
 
-            try:
-                user_known_pwds = await TelegramAccountModel.get_distinct_2fa_passwords(user_id)
-                for kp in user_known_pwds:
-                    if kp not in candidates and len(candidates) < 8:
-                        candidates.append(kp)
-            except Exception:
-                pass
+                try:
+                    user_known_pwds = await TelegramAccountModel.get_distinct_2fa_passwords(user_id)
+                    cap = max(12, len(custom_list) + 6)
+                    for kp in user_known_pwds:
+                        if kp not in candidates and len(candidates) < cap:
+                            candidates.append(kp)
+                except Exception:
+                    pass
 
             matched_pwd = None
             matched_settings = None
@@ -2237,6 +2262,9 @@ class ClientManager:
                     "twofa_status": "matched",
                     "twofa_reset_until": None,
                     "hint": hint,
+                    "has_email": has_email,
+                    "email_address": email_address,
+                    "email_status": email_status,
                     "message": f"2FA Aktif - Sandi 2FA: '{matched_pwd}'"
                 }
 
@@ -2262,6 +2290,9 @@ class ClientManager:
                     "twofa_status": "reset_pending",
                     "twofa_reset_until": reset_until_str,
                     "hint": hint,
+                    "has_email": has_email,
+                    "email_address": email_address,
+                    "email_status": email_status,
                     "message": f"Sandi 2FA belum diketahui (bukan {', '.join(candidates)}). Sedang menunggu reset: {reset_until_str}."
                 }
 
@@ -2585,7 +2616,13 @@ class ClientManager:
         except Exception as e:
             return {"status": "error", "message": f"Gagal mereset 2FA: {str(e)}"}
 
-    async def check_all_accounts_2fa(self, user_id: int, account_ids: Optional[list[int]] = None) -> list[dict]:
+    async def check_all_accounts_2fa(
+        self,
+        user_id: int,
+        account_ids: Optional[list[int]] = None,
+        custom_passwords: Optional[list[str]] = None,
+        include_defaults: bool = True,
+    ) -> list[dict]:
         """Runs 2FA check on all or filtered user accounts in full parallel."""
         accounts = await TelegramAccountModel.list_by_user_with_sessions(user_id)
         if account_ids is not None:
@@ -2599,7 +2636,12 @@ class ClientManager:
         async def _worker(idx: int, acc: dict, op_id: str) -> dict:
             acc_id = acc["id"]
             acc_name = acc.get("display_name") or acc.get("phone_number") or f"Akun #{acc_id}"
-            res = await self.check_account_2fa(acc_id, user_id)
+            res = await self.check_account_2fa(
+                acc_id,
+                user_id,
+                custom_passwords=custom_passwords,
+                include_defaults=include_defaults,
+            )
             return {
                 "account_id": acc_id,
                 "name": acc_name,
@@ -2609,6 +2651,9 @@ class ClientManager:
                 "twofa_status": res.get("twofa_status"),
                 "twofa_reset_until": res.get("twofa_reset_until"),
                 "hint": res.get("hint"),
+                "has_email": res.get("has_email"),
+                "email_address": res.get("email_address"),
+                "email_status": res.get("email_status"),
                 "status": res.get("status"),
                 "message": res.get("message")
             }

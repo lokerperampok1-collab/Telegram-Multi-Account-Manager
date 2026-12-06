@@ -34,6 +34,9 @@ class CheckFilterRequest(BaseModel):
     twofa: Optional[str] = None
     email: Optional[str] = None
     spambot: Optional[str] = None
+    passwords: Optional[List[str]] = None
+    custom_password: Optional[str] = None
+    include_defaults: bool = True
 
 async def _resolve_account_ids_from_filter(user_id: int, req: Optional[CheckFilterRequest]) -> Optional[List[int]]:
     if not req:
@@ -274,7 +277,17 @@ async def check_all_2fa(
 ):
     """Checks Two-Step Verification (2FA) for filtered or all user accounts in parallel."""
     target_ids = await _resolve_account_ids_from_filter(current_user["id"], req)
-    results = await client_manager.check_all_accounts_2fa(current_user["id"], account_ids=target_ids)
+    custom_passwords = client_manager._parse_2fa_passwords(
+        req.custom_password if req else None,
+        req.passwords if req else None,
+    )
+    include_defaults = req.include_defaults if req is not None else True
+    results = await client_manager.check_all_accounts_2fa(
+        current_user["id"],
+        account_ids=target_ids,
+        custom_passwords=custom_passwords or None,
+        include_defaults=include_defaults,
+    )
     return {"status": "success", "results": results}
 
 # ----------------- Email / Recovery Email Checker -----------------
