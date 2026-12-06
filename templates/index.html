@@ -152,6 +152,13 @@
           </svg>
           <span class="nav-text">Cek Status 2FA</span>
         </button>
+        <button class="nav-item" id="sidebar-check-email-btn">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+            <polyline points="22,6 12,13 2,6"></polyline>
+          </svg>
+          <span class="nav-text">Cek Surel / Email</span>
+        </button>
         <button class="nav-item" data-view="view-change-2fa" id="nav-btn-change-2fa">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path>
@@ -307,6 +314,9 @@
               <button class="btn btn-secondary btn-sm" id="check-all-2fa-btn" title="Cek status 2FA (Cloud Password) untuk semua akun">
                 🔒 Cek 2FA Semua
               </button>
+              <button class="btn btn-secondary btn-sm" id="check-all-email-btn" title="Cek status surel / email untuk semua akun">
+                📧 Cek Email Semua
+              </button>
               <button class="btn btn-secondary btn-sm" id="goto-change-2fa-btn" title="Ganti atau pasang sandi 2FA (Template 0707 / 26)">
                 🔐 Ganti 2FA
               </button>
@@ -364,6 +374,16 @@
                 <option value="reset_pending">⏳ Menunggu Reset (7 Hari)</option>
                 <option value="enabled">🔒 Ada 2FA (Semua)</option>
                 <option value="disabled">🔓 Tanpa 2FA</option>
+                <option value="unknown">❓ Belum Dicek</option>
+              </select>
+
+              <!-- Filter by Email Status -->
+              <select id="account-email-filter" class="filter-select" title="Filter Status Surel / Email">
+                <option value="all">Semua (Email)</option>
+                <option value="has_email">📧 Ada Email (Semua)</option>
+                <option value="verified">✅ Email Terverifikasi</option>
+                <option value="unconfirmed">⏳ Email Belum Konfirmasi</option>
+                <option value="no_email">🚫 Tanpa Email</option>
                 <option value="unknown">❓ Belum Dicek</option>
               </select>
 
@@ -2039,8 +2059,8 @@ Halo semuanya, selamat beraktivitas ya</textarea>
   <div id="toast-container"></div>
 
   <!-- Scripts -->
-  <script src="/static/js/app.js?v=20261108"></script>
-  <script src="/static/js/accounts.js?v=20261128"></script>
+  <script src="/static/js/app.js?v=20261206"></script>
+  <script src="/static/js/accounts.js?v=20261206"></script>
   <script src="/static/js/telegram-login.js?v=20261128"></script>
   <script src="/static/js/transfer.js?v=20261113"></script>
 </body>

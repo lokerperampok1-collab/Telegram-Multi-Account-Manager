@@ -32,6 +32,7 @@ class CheckFilterRequest(BaseModel):
     id_filter: Optional[str] = None
     status: Optional[str] = None
     twofa: Optional[str] = None
+    email: Optional[str] = None
     spambot: Optional[str] = None
 
 async def _resolve_account_ids_from_filter(user_id: int, req: Optional[CheckFilterRequest]) -> Optional[List[int]]:
@@ -44,6 +45,7 @@ async def _resolve_account_ids_from_filter(user_id: int, req: Optional[CheckFilt
         req.id_filter and req.id_filter.strip(),
         req.status and req.status != 'all',
         req.twofa and req.twofa != 'all',
+        req.email and req.email != 'all',
         req.spambot and req.spambot != 'all'
     ]):
         filtered = await TelegramAccountModel.list_paginated(
@@ -53,6 +55,7 @@ async def _resolve_account_ids_from_filter(user_id: int, req: Optional[CheckFilt
             status=req.status,
             telegram_id_filter=req.id_filter,
             twofa_filter=req.twofa,
+            email_filter=req.email,
             spambot_filter=req.spambot
         )
         return [a["id"] for a in filtered["items"]]
@@ -76,6 +79,7 @@ async def list_accounts(
     telegram_id: Optional[str] = None,
     id_filter: Optional[str] = None,
     twofa: Optional[str] = None,
+    email: Optional[str] = None,
     spambot: Optional[str] = None,
     sort: Optional[str] = "id_desc",
     current_user: dict = Depends(get_current_user)
@@ -90,6 +94,7 @@ async def list_accounts(
         status=status,
         telegram_id_filter=tg_filter,
         twofa_filter=twofa,
+        email_filter=email,
         spambot_filter=spambot,
         sort=sort
     )
@@ -270,6 +275,24 @@ async def check_all_2fa(
     """Checks Two-Step Verification (2FA) for filtered or all user accounts in parallel."""
     target_ids = await _resolve_account_ids_from_filter(current_user["id"], req)
     results = await client_manager.check_all_accounts_2fa(current_user["id"], account_ids=target_ids)
+    return {"status": "success", "results": results}
+
+# ----------------- Email / Recovery Email Checker -----------------
+
+@router.post("/{account_id}/check-email")
+async def check_account_email(account_id: int, current_user: dict = Depends(get_current_user)):
+    """Checks bound / recovery / login email status for a single Telegram account."""
+    res = await client_manager.check_account_email(account_id, current_user["id"])
+    return res
+
+@router.post("/check-email-all")
+async def check_all_email(
+    req: Optional[CheckFilterRequest] = None,
+    current_user: dict = Depends(get_current_user)
+):
+    """Checks bound / recovery / login email status for filtered or all user accounts in parallel."""
+    target_ids = await _resolve_account_ids_from_filter(current_user["id"], req)
+    results = await client_manager.check_all_accounts_email(current_user["id"], account_ids=target_ids)
     return {"status": "success", "results": results}
 
 @router.post("/change-2fa")

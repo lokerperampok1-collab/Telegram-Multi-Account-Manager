@@ -168,6 +168,15 @@ document.addEventListener('DOMContentLoaded', () => {
       });
     }
 
+    const sideCheckEmailBtn = document.getElementById('sidebar-check-email-btn');
+    if (sideCheckEmailBtn) {
+      sideCheckEmailBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        closeSidebar();
+        if (window.checkAllAccountsEmail) window.checkAllAccountsEmail();
+      });
+    }
+
     const sideExportJsonBtn = document.getElementById('sidebar-export-json-btn');
     if (sideExportJsonBtn) {
       sideExportJsonBtn.addEventListener('click', (e) => {

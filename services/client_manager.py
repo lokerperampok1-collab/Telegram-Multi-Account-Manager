@@ -2064,7 +2064,38 @@ class ClientManager:
                 }
             return {"status": "error", "message": f"Gagal mengambil pesan OTP: {str(e)}"}
 
-    # ------------------ 2FA Status Checker ------------------
+    # ------------------ 2FA & Email Status Checker ------------------
+
+    @staticmethod
+    def _extract_email_info(pwd, pwd_settings=None) -> tuple[bool, Optional[str], str, str]:
+        """Extracts email presence, address/pattern, status code, and summary message from Telegram Password objects."""
+        login_email = (getattr(pwd, "login_email_pattern", None) or "").strip()
+        unconfirmed_email = (getattr(pwd, "email_unconfirmed_pattern", None) or "").strip()
+        has_recovery = bool(getattr(pwd, "has_recovery", False))
+        recovery_email = (getattr(pwd_settings, "email", None) or "").strip() if pwd_settings else ""
+
+        parts = []
+        if login_email:
+            parts.append(("Login", login_email))
+        if recovery_email:
+            parts.append(("2FA", recovery_email))
+
+        if parts or has_recovery:
+            if len(parts) == 1:
+                display_email = parts[0][1]
+            elif len(parts) >= 2:
+                if parts[0][1].lower() == parts[1][1].lower():
+                    display_email = parts[0][1]
+                else:
+                    display_email = f"{parts[0][0]}: {parts[0][1]} | {parts[1][0]}: {parts[1][1]}"
+            else:
+                display_email = "Recovery 2FA (Aktif)"
+            return True, display_email, "has_email", f"Email Terpasang: {display_email}"
+
+        if unconfirmed_email:
+            return True, unconfirmed_email, "unconfirmed", f"Email Belum Konfirmasi: {unconfirmed_email}"
+
+        return False, None, "no_email", "Tidak ada email / surel terpasang"
 
     async def check_account_2fa(self, account_id: int, user_id: int, custom_password: Optional[str] = None) -> dict:
         """Queries Telegram to check if Two-Step Verification (2FA) is enabled, verifies saved/known passwords, and retrieves hint."""
@@ -2094,6 +2125,16 @@ class ClientManager:
             pending_reset_date = getattr(pwd, 'pending_reset_date', None)
 
             if not has_2fa:
+                has_email, email_address, email_status, _ = self._extract_email_info(pwd, None)
+                try:
+                    await TelegramAccountModel.update_email_status(
+                        account_id=account_id,
+                        has_email=has_email,
+                        email_address=email_address,
+                        email_status=email_status
+                    )
+                except Exception:
+                    pass
                 await TelegramAccountModel.update_2fa_status(
                     account_id=account_id,
                     has_2fa=False,
@@ -2112,6 +2153,9 @@ class ClientManager:
                     "twofa_status": "no_2fa",
                     "twofa_reset_until": None,
                     "hint": hint,
+                    "has_email": has_email,
+                    "email_address": email_address,
+                    "email_status": email_status,
                     "message": "2FA Tidak Aktif (Tanpa Password)"
                 }
 
@@ -2141,18 +2185,30 @@ class ClientManager:
                 pass
 
             matched_pwd = None
+            matched_settings = None
             for cand in candidates:
                 try:
                     # Ambil SRP challenge baru setiap percobaan karena Telegram meng-invalidasi srp_id setelah percobaan password yang salah
                     pwd_cand = await client(GetPasswordRequest())
                     check_srp = pwd_mod.compute_check(pwd_cand, cand)
-                    await client(GetPasswordSettingsRequest(password=check_srp))
+                    matched_settings = await client(GetPasswordSettingsRequest(password=check_srp))
                     matched_pwd = cand
                     break
                 except PasswordHashInvalidError:
                     continue
                 except Exception:
                     continue
+
+            has_email, email_address, email_status, _ = self._extract_email_info(pwd, matched_settings)
+            try:
+                await TelegramAccountModel.update_email_status(
+                    account_id=account_id,
+                    has_email=has_email,
+                    email_address=email_address,
+                    email_status=email_status
+                )
+            except Exception:
+                pass
 
             if matched_pwd:
                 # Jika akun sebelumnya memiliki pending reset tapi ternyata password cocok,
@@ -2229,6 +2285,9 @@ class ClientManager:
                 "twofa_status": "mismatch",
                 "twofa_reset_until": None,
                 "hint": hint,
+                "has_email": has_email,
+                "email_address": email_address,
+                "email_status": email_status,
                 "message": f"Sandi 2FA belum tersimpan / tidak cocok dengan kandidat ({', '.join(candidates)})."
             }
         except (UserDeactivatedError, UserDeactivatedBanError, AuthKeyUnregisteredError):
@@ -2265,6 +2324,149 @@ class ClientManager:
                     "message": f"Sesi akun mati/ter-revoke ({str(e)}) dan telah otomatis dihapus dari daftar akun."
                 }
             return {"status": "error", "message": f"Gagal mengecek status 2FA: {str(e)}"}
+
+    async def check_account_email(self, account_id: int, user_id: int) -> dict:
+        """Queries Telegram GetPasswordRequest (+ optional GetPasswordSettingsRequest) to check login/recovery email."""
+        account = await TelegramAccountModel.get_by_id(account_id, user_id)
+        if not account:
+            return {"status": "error", "message": "Akun tidak ditemukan"}
+
+        client = self._active_clients.get(account_id)
+        if not client or not client.is_connected():
+            connect_res = await self.connect_account(account_id, user_id)
+            if connect_res.get("status") != "success":
+                return {
+                    "status": "error",
+                    "account_deleted": connect_res.get("account_deleted", False),
+                    "message": f"Gagal menghubungkan sesi akun: {connect_res.get('message', 'Sesi mati / kedaluwarsa')}"
+                }
+            client = self._active_clients.get(account_id)
+
+        try:
+            if not await client.is_user_authorized():
+                cl = self._active_clients.pop(account_id, None)
+                if cl and cl.is_connected():
+                    try:
+                        await cl.disconnect()
+                    except Exception:
+                        pass
+                await TelegramAccountModel.delete(account_id, user_id)
+                return {
+                    "status": "error",
+                    "session_revoked": True,
+                    "account_deleted": True,
+                    "account_id": account_id,
+                    "message": "Sesi tidak terotorisasi (mati/revoke) dan telah otomatis dihapus dari daftar akun."
+                }
+
+            pwd = await client(GetPasswordRequest())
+            pwd_settings = None
+            saved_pwd = account.get("twofa_password")
+            if getattr(pwd, "has_password", False) and getattr(pwd, "has_recovery", False) and saved_pwd:
+                try:
+                    check_srp = pwd_mod.compute_check(pwd, str(saved_pwd))
+                    pwd_settings = await client(GetPasswordSettingsRequest(password=check_srp))
+                except Exception:
+                    pwd_settings = None
+
+            has_email, email_address, email_status, msg = self._extract_email_info(pwd, pwd_settings)
+            await TelegramAccountModel.update_email_status(
+                account_id=account_id,
+                has_email=has_email,
+                email_address=email_address,
+                email_status=email_status
+            )
+            return {
+                "status": "success",
+                "account_id": account_id,
+                "phone_number": account.get("phone_number"),
+                "display_name": account.get("display_name"),
+                "has_email": has_email,
+                "email_address": email_address,
+                "email_status": email_status,
+                "login_email_pattern": getattr(pwd, "login_email_pattern", None),
+                "has_recovery": bool(getattr(pwd, "has_recovery", False)),
+                "email_unconfirmed_pattern": getattr(pwd, "email_unconfirmed_pattern", None),
+                "message": msg,
+            }
+        except (UserDeactivatedError, UserDeactivatedBanError, AuthKeyUnregisteredError):
+            cl = self._active_clients.pop(account_id, None)
+            if cl and cl.is_connected():
+                try:
+                    await cl.disconnect()
+                except Exception:
+                    pass
+            await TelegramAccountModel.delete(account_id, user_id)
+            return {
+                "status": "error",
+                "session_revoked": True,
+                "account_deleted": True,
+                "account_id": account_id,
+                "message": "Akun Telegram telah mati/ter-revoke dan telah otomatis dihapus dari daftar akun."
+            }
+        except FloodWaitError as e:
+            return {"status": "error", "message": f"Terkena FloodWait Telegram, tunggu {e.seconds} detik."}
+        except Exception as e:
+            if is_session_dead_or_revoked(e):
+                cl = self._active_clients.pop(account_id, None)
+                if cl and cl.is_connected():
+                    try:
+                        await cl.disconnect()
+                    except Exception:
+                        pass
+                await TelegramAccountModel.delete(account_id, user_id)
+                return {
+                    "status": "error",
+                    "session_revoked": True,
+                    "account_deleted": True,
+                    "account_id": account_id,
+                    "message": f"Sesi akun mati/ter-revoke ({str(e)}) dan telah otomatis dihapus dari daftar akun."
+                }
+            return {"status": "error", "message": f"Gagal mengecek status email: {str(e)}"}
+
+    async def check_all_accounts_email(self, user_id: int, account_ids: Optional[list[int]] = None) -> list[dict]:
+        """Runs email checks on all or filtered user accounts in parallel."""
+        accounts = await TelegramAccountModel.list_by_user_with_sessions(user_id)
+        if account_ids is not None:
+            target_set = set(account_ids)
+            accounts = [a for a in accounts if a["id"] in target_set]
+        if not accounts:
+            return []
+
+        count_desc = f"{len(accounts)} Akun Terfilter" if account_ids is not None else f"Semua Akun ({len(accounts)})"
+
+        async def _worker(idx: int, acc: dict, op_id: str) -> dict:
+            acc_id = acc["id"]
+            acc_name = acc.get("display_name") or acc.get("phone_number") or f"Akun #{acc_id}"
+            res = await self.check_account_email(acc_id, user_id)
+            return {
+                "account_id": acc_id,
+                "name": acc_name,
+                "phone": acc.get("phone_number"),
+                "has_email": res.get("has_email"),
+                "email_address": res.get("email_address"),
+                "email_status": res.get("email_status"),
+                "status": res.get("status"),
+                "message": res.get("message"),
+            }
+
+        def _cancel_row(idx: int, acc: dict) -> dict:
+            return {
+                "account_id": acc["id"],
+                "name": acc.get("display_name") or acc.get("phone_number") or f"Akun #{acc['id']}",
+                "phone": acc.get("phone_number"),
+                "status": "cancelled",
+                "message": "Proses dihentikan oleh pengguna",
+            }
+
+        return await self._run_parallel_bulk(
+            "email",
+            f"Cek Email ({count_desc})",
+            accounts,
+            _worker,
+            delay_seconds=0.0,
+            cancel_row_fn=_cancel_row,
+        )
 
     async def reset_account_2fa(self, account_id: int, user_id: int) -> dict:
         """Explicitly requests a 2FA password reset from Telegram for an account."""

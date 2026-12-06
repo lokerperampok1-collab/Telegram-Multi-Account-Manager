@@ -8,6 +8,7 @@ let accountPagination = {
   status: 'all',
   idFilter: '',
   twofa: 'all',
+  email: 'all',
   spambot: 'all',
   sort: 'id_desc'
 };
@@ -18,6 +19,7 @@ function hasActiveAccountFilter() {
     (accountPagination.idFilter && accountPagination.idFilter.trim()) ||
     (accountPagination.status && accountPagination.status !== 'all') ||
     (accountPagination.twofa && accountPagination.twofa !== 'all') ||
+    (accountPagination.email && accountPagination.email !== 'all') ||
     (accountPagination.spambot && accountPagination.spambot !== 'all')
   );
 }
@@ -29,6 +31,7 @@ function getActiveAccountFilterPayload() {
     id_filter: accountPagination.idFilter ? accountPagination.idFilter.trim() : undefined,
     status: accountPagination.status !== 'all' ? accountPagination.status : undefined,
     twofa: accountPagination.twofa !== 'all' ? accountPagination.twofa : undefined,
+    email: accountPagination.email !== 'all' ? accountPagination.email : undefined,
     spambot: accountPagination.spambot !== 'all' ? accountPagination.spambot : undefined
   };
 }
@@ -56,6 +59,17 @@ function updateFilterActionButtons() {
     } else {
       check2faBtn.innerHTML = `🔒 Cek 2FA Semua`;
       check2faBtn.title = `Cek status 2FA untuk semua akun`;
+    }
+  }
+
+  const checkEmailBtn = document.getElementById('check-all-email-btn');
+  if (checkEmailBtn && !checkEmailBtn.disabled) {
+    if (isFiltered) {
+      checkEmailBtn.innerHTML = `📧 Cek Email (${count})`;
+      checkEmailBtn.title = `Cek status email untuk ${count} akun yang cocok dengan filter saat ini`;
+    } else {
+      checkEmailBtn.innerHTML = `📧 Cek Email Semua`;
+      checkEmailBtn.title = `Cek status email untuk semua akun`;
     }
   }
 
@@ -103,6 +117,9 @@ async function loadAccounts(targetPage = null) {
     }
     if (accountPagination.twofa && accountPagination.twofa !== 'all') {
       url += `&twofa=${encodeURIComponent(accountPagination.twofa)}`;
+    }
+    if (accountPagination.email && accountPagination.email !== 'all') {
+      url += `&email=${encodeURIComponent(accountPagination.email)}`;
     }
     if (accountPagination.spambot && accountPagination.spambot !== 'all') {
       url += `&spambot=${encodeURIComponent(accountPagination.spambot)}`;
@@ -246,6 +263,12 @@ function renderAccounts(accounts) {
             <span>Status 2FA</span>
             <span id="twofa-badge-${acc.id}" style="cursor: pointer;" onclick="checkAccount2FA(${acc.id})" title="Klik untuk cek status 2FA">
               ${get2FaBadgeHtml(acc)}
+            </span>
+          </div>
+          <div class="detail-row">
+            <span>Surel / Email</span>
+            <span id="email-badge-${acc.id}" style="cursor: pointer;" onclick="checkAccountEmail(${acc.id})" title="Klik untuk cek status email akun ini">
+              ${getEmailBadgeHtml(acc)}
             </span>
           </div>
           <div class="detail-row">
@@ -912,6 +935,170 @@ async function checkAllAccounts2FA() {
   }
 }
 
+// ----------------- Email / Recovery Email Checker Logic -----------------
+
+function getEmailBadgeHtml(acc) {
+  const emailAddr = (acc.email_address || '').trim();
+  const status = acc.email_status;
+  if (status === 'unconfirmed') {
+    const label = emailAddr || 'Belum Konfirmasi';
+    return `<span style="color: var(--accent-amber); font-weight: 600;" title="Email menunggu konfirmasi: ${escapeHtml(label)}">⏳ ${escapeHtml(label)}</span>`;
+  }
+  if (status === 'has_email' || acc.has_email === 1 || acc.has_email === true) {
+    const label = emailAddr || 'Ada Email';
+    return `<span style="color: var(--accent-green); font-weight: 600;" title="Email terpasang: ${escapeHtml(label)}">📧 ${escapeHtml(label)}</span>`;
+  }
+  if (status === 'no_email' || acc.has_email === 0 || acc.has_email === false) {
+    return `<span style="color: var(--text-muted);" title="Tidak ada email login / recovery terpasang">🚫 Tanpa Email</span>`;
+  }
+  return `<span style="color: var(--accent-cyan); font-weight: 500;" title="Klik untuk cek status email">🔍 Cek Email</span>`;
+}
+window.getEmailBadgeHtml = getEmailBadgeHtml;
+
+async function checkAccountEmail(accountId) {
+  const badge = document.getElementById(`email-badge-${accountId}`);
+  if (badge) {
+    badge.innerHTML = '<div class="spinner" style="width: 12px; height: 12px; display: inline-block;"></div> Memeriksa...';
+  }
+
+  try {
+    const res = await fetch(`/api/accounts/${accountId}/check-email`, {
+      method: 'POST',
+      headers: getAuthHeaders()
+    });
+    const rawText = await res.text();
+    let data = {};
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch (_) {}
+
+    if (!res.ok) {
+      const errMsg = data.detail || `Gagal memeriksa email (HTTP ${res.status})`;
+      if (badge) badge.innerHTML = `<span style="color: var(--accent-rose);">Error (${res.status})</span>`;
+      showToast(errMsg, 'error');
+      return;
+    }
+
+    if (data.account_deleted || data.session_revoked) {
+      showToast(`⚠️ ${data.message || 'Sesi akun mati/ter-revoke dan telah otomatis dihapus dari dashboard.'}`, 'warning');
+      const card = document.getElementById(`account-card-${accountId}`);
+      if (card) card.remove();
+      loadAccounts();
+      return;
+    }
+
+    if (badge) {
+      if (data.status === 'success') {
+        badge.innerHTML = getEmailBadgeHtml(data);
+        badge.title = data.message || 'Klik untuk cek ulang email';
+      } else {
+        badge.innerHTML = `<span style="color: var(--accent-rose);" title="${escapeHtml(data.message || 'Gagal cek')}">⚠️ Gagal</span>`;
+      }
+    }
+
+    if (data.status === 'success') {
+      showToast(data.message || 'Pemeriksaan email selesai', data.has_email ? 'success' : 'info');
+    } else {
+      showToast(data.message || data.detail || 'Gagal mengecek email', 'error');
+    }
+  } catch (e) {
+    if (badge) badge.innerHTML = '<span style="color: var(--accent-rose);">Gagal</span>';
+    showToast('Koneksi server gagal', 'error');
+  }
+}
+window.checkAccountEmail = checkAccountEmail;
+
+async function checkAllAccountsEmail() {
+  const btn = document.getElementById('check-all-email-btn');
+  const isFiltered = hasActiveAccountFilter();
+  const count = accountPagination.total || 0;
+
+  if (isFiltered && count === 0) {
+    showToast('Tidak ada akun yang cocok dengan filter saat ini', 'warning');
+    return;
+  }
+
+  const targetLabel = isFiltered ? `${count} Akun Terfilter` : 'Semua Akun';
+
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '<div class="spinner"></div> Cek Email...';
+  }
+  if (window.OperationManager) {
+    window.OperationManager.setRunning(`Cek Email (${targetLabel})`, 'accounts-cancel-btn');
+  }
+  showToast(
+    isFiltered
+      ? `Memeriksa status email untuk ${count} akun terfilter...`
+      : 'Memeriksa status email untuk semua akun...',
+    'info'
+  );
+
+  const payload = getActiveAccountFilterPayload();
+
+  try {
+    const res = await fetch('/api/accounts/check-email-all', {
+      method: 'POST',
+      headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const rawText = await res.text();
+    let data = {};
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch (_) {}
+
+    if (res.ok && data.results) {
+      let countVerified = 0;
+      let countUnconfirmed = 0;
+      let countNoEmail = 0;
+      let countError = 0;
+
+      data.results.forEach(r => {
+        const badge = document.getElementById(`email-badge-${r.account_id}`);
+        if (r.status === 'success') {
+          if (r.email_status === 'unconfirmed') countUnconfirmed++;
+          else if (r.has_email) countVerified++;
+          else countNoEmail++;
+          if (badge) {
+            badge.innerHTML = getEmailBadgeHtml(r);
+            badge.title = r.message || 'Klik untuk cek ulang email';
+          }
+        } else if (r.status === 'cancelled') {
+          if (badge) badge.innerHTML = '<span style="color: var(--accent-amber);">⛔ Dibatalkan</span>';
+        } else {
+          countError++;
+          if (badge) badge.innerHTML = `<span style="color: var(--accent-rose);" title="${escapeHtml(r.message || 'Gagal cek')}">⚠️ Gagal</span>`;
+        }
+      });
+
+      const parts = [];
+      if (countVerified) parts.push(`Ada Email: ${countVerified}`);
+      if (countUnconfirmed) parts.push(`Belum Konfirmasi: ${countUnconfirmed}`);
+      if (countNoEmail) parts.push(`Tanpa Email: ${countNoEmail}`);
+      if (countError) parts.push(`Gagal: ${countError}`);
+      const detail = parts.length ? ` (${parts.join(', ')})` : '';
+      showToast(`Cek email selesai untuk ${data.results.length} akun${detail}`, 'success');
+      if (accountPagination.email && accountPagination.email !== 'all') {
+        loadAccounts();
+      }
+    } else {
+      showToast(data.detail || `Gagal memeriksa status email (HTTP ${res.status})`, 'error');
+    }
+  } catch (e) {
+    showToast('Koneksi server gagal', 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      updateFilterActionButtons();
+    }
+    if (window.OperationManager) {
+      window.OperationManager.setFinished('accounts-cancel-btn');
+    }
+  }
+}
+window.checkAllAccountsEmail = checkAllAccountsEmail;
+
 // ----------------- Export Sessions Logic -----------------
 
 let cachedExportAccounts = [];
@@ -1354,6 +1541,11 @@ document.addEventListener('DOMContentLoaded', () => {
     checkAll2faBtn.addEventListener('click', checkAllAccounts2FA);
   }
 
+  const checkAllEmailBtn = document.getElementById('check-all-email-btn');
+  if (checkAllEmailBtn) {
+    checkAllEmailBtn.addEventListener('click', checkAllAccountsEmail);
+  }
+
   const gotoProfileBtn = document.getElementById('goto-profile-btn');
   if (gotoProfileBtn) {
     gotoProfileBtn.addEventListener('click', (e) => {
@@ -1583,6 +1775,15 @@ document.addEventListener('DOMContentLoaded', () => {
   if (twofaFilter) {
     twofaFilter.addEventListener('change', (e) => {
       accountPagination.twofa = e.target.value;
+      accountPagination.page = 1;
+      loadAccounts();
+    });
+  }
+
+  const emailFilter = document.getElementById('account-email-filter');
+  if (emailFilter) {
+    emailFilter.addEventListener('change', (e) => {
+      accountPagination.email = e.target.value;
       accountPagination.page = 1;
       loadAccounts();
     });

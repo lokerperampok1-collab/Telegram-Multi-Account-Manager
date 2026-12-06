@@ -184,7 +184,8 @@ class TelegramAccountModel:
                 cursor = await db.execute(
                     """
                     SELECT id, user_id, phone_number, display_name, username, telegram_id, is_active, last_connected, added_at,
-                           has_2fa, twofa_hint, twofa_password, twofa_status, twofa_reset_until
+                           has_2fa, twofa_hint, twofa_password, twofa_status, twofa_reset_until,
+                           spambot_status, spambot_message, has_email, email_address, email_status
                     FROM telegram_accounts
                     ORDER BY id DESC
                     """
@@ -193,7 +194,8 @@ class TelegramAccountModel:
                 cursor = await db.execute(
                     """
                     SELECT id, user_id, phone_number, display_name, username, telegram_id, is_active, last_connected, added_at,
-                           has_2fa, twofa_hint, twofa_password, twofa_status, twofa_reset_until
+                           has_2fa, twofa_hint, twofa_password, twofa_status, twofa_reset_until,
+                           spambot_status, spambot_message, has_email, email_address, email_status
                     FROM telegram_accounts
                     WHERE user_id = ?
                     ORDER BY id DESC
@@ -213,6 +215,7 @@ class TelegramAccountModel:
         telegram_id_filter: Optional[str] = None,
         id_filter: Optional[str] = None,
         twofa_filter: Optional[str] = None,
+        email_filter: Optional[str] = None,
         spambot_filter: Optional[str] = None,
         sort: Optional[str] = "id_desc"
     ) -> Dict[str, Any]:
@@ -232,9 +235,9 @@ class TelegramAccountModel:
                 clean_s = search.strip()
                 s = f"%{clean_s}%"
                 s_prefix = f"{clean_s}%"
-                # Search matches Telegram ID prefix, phone, name, username, or spambot info
-                where_clauses.append("(CAST(telegram_id AS TEXT) LIKE ? OR phone_number LIKE ? OR display_name LIKE ? OR username LIKE ? OR spambot_status LIKE ? OR spambot_message LIKE ?)")
-                params.extend([s_prefix, s, s, s, s, s])
+                # Search matches Telegram ID prefix, phone, name, username, spambot, or email info
+                where_clauses.append("(CAST(telegram_id AS TEXT) LIKE ? OR phone_number LIKE ? OR display_name LIKE ? OR username LIKE ? OR spambot_status LIKE ? OR spambot_message LIKE ? OR email_address LIKE ?)")
+                params.extend([s_prefix, s, s, s, s, s, s])
 
             # Telegram ID prefix search: e.g. "62", "78", or comma-separated "62, 78"
             target_tg_filter = telegram_id_filter or id_filter
@@ -271,6 +274,18 @@ class TelegramAccountModel:
                 where_clauses.append("has_2fa = 0")
             elif twofa_filter == "unknown":
                 where_clauses.append("has_2fa IS NULL")
+
+            # Email Filter
+            if email_filter == "has_email":
+                where_clauses.append("(has_email = 1 OR email_status IN ('has_email', 'unconfirmed'))")
+            elif email_filter == "verified":
+                where_clauses.append("email_status = 'has_email'")
+            elif email_filter == "unconfirmed":
+                where_clauses.append("email_status = 'unconfirmed'")
+            elif email_filter == "no_email":
+                where_clauses.append("(has_email = 0 OR email_status = 'no_email')")
+            elif email_filter == "unknown":
+                where_clauses.append("(has_email IS NULL AND email_status IS NULL)")
 
             # SpamBot Health Filter
             if spambot_filter == "frozen":
@@ -320,7 +335,7 @@ class TelegramAccountModel:
             query = f"""
                 SELECT id, user_id, phone_number, display_name, username, telegram_id, is_active, last_connected, added_at,
                        has_2fa, twofa_hint, twofa_password, twofa_status, twofa_reset_until,
-                       spambot_status, spambot_message
+                       spambot_status, spambot_message, has_email, email_address, email_status
                 FROM telegram_accounts
                 WHERE {where_sql}
                 ORDER BY {order_by}
@@ -409,7 +424,7 @@ class TelegramAccountModel:
                     """
                     SELECT id, user_id, phone_number, display_name, username, telegram_id, session_string, is_active, last_connected, added_at,
                            has_2fa, twofa_hint, twofa_password, twofa_status, twofa_reset_until,
-                           spambot_status, spambot_message
+                           spambot_status, spambot_message, has_email, email_address, email_status
                     FROM telegram_accounts
                     ORDER BY id DESC
                     """
@@ -419,7 +434,7 @@ class TelegramAccountModel:
                     """
                     SELECT id, user_id, phone_number, display_name, username, telegram_id, session_string, is_active, last_connected, added_at,
                            has_2fa, twofa_hint, twofa_password, twofa_status, twofa_reset_until,
-                           spambot_status, spambot_message
+                           spambot_status, spambot_message, has_email, email_address, email_status
                     FROM telegram_accounts
                     WHERE user_id = ?
                     ORDER BY id DESC
@@ -436,6 +451,21 @@ class TelegramAccountModel:
             await db.execute(
                 "UPDATE telegram_accounts SET spambot_status = ?, spambot_message = ? WHERE id = ?",
                 (spambot_status, spambot_message, account_id)
+            )
+            await db.commit()
+
+    @staticmethod
+    async def update_email_status(
+        account_id: int,
+        has_email: bool,
+        email_address: Optional[str] = None,
+        email_status: Optional[str] = None
+    ):
+        """Updates bound / recovery / login email status for an account."""
+        async with db_connect(write=True) as db:
+            await db.execute(
+                "UPDATE telegram_accounts SET has_email = ?, email_address = ?, email_status = ? WHERE id = ?",
+                (1 if has_email else 0, email_address, email_status, account_id)
             )
             await db.commit()
 
