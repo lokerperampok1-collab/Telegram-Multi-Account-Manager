@@ -2,6 +2,7 @@ import os
 import io
 import re
 import json
+import shutil
 import base64
 import struct
 import sqlite3
@@ -9,6 +10,7 @@ import zipfile
 import tempfile
 import ipaddress
 import logging
+import subprocess
 from typing import List, Optional, Tuple
 from telethon.sessions import SQLiteSession, StringSession
 
@@ -349,6 +351,129 @@ def extract_sessions_from_zip(zip_bytes: bytes, zip_password: Optional[str] = No
         logger.warning(f"Error parsing ZIP session archive: {e}")
     return extracted
 
+
+def _extract_rar_with_cli(rar_path: str, out_dir: str, rar_password: Optional[str] = None) -> bool:
+    """Attempts to extract a .rar archive using tar (Windows bsdtar / libarchive), 7z, or unrar."""
+    commands = []
+    if not rar_password and shutil.which("tar"):
+        commands.append(["tar", "-xf", rar_path, "-C", out_dir])
+
+    seven_z = shutil.which("7z")
+    if not seven_z and os.name == "nt":
+        for cand in (
+            r"C:\Program Files\7-Zip\7z.exe",
+            r"C:\Program Files (x86)\7-Zip\7z.exe",
+            r"C:\Program Files (x86)\AOMEI Partition Assistant\7z.exe",
+        ):
+            if os.path.isfile(cand):
+                seven_z = cand
+                break
+    if seven_z:
+        cmd = [seven_z, "x", "-y", f"-o{out_dir}"]
+        if rar_password:
+            cmd.append(f"-p{rar_password}")
+        else:
+            cmd.append("-p-")
+        cmd.append(rar_path)
+        commands.append(cmd)
+
+    unrar_bin = shutil.which("unrar")
+    if unrar_bin:
+        cmd = [unrar_bin, "x", "-y"]
+        if rar_password:
+            cmd.append(f"-p{rar_password}")
+        else:
+            cmd.append("-p-")
+        cmd.extend([rar_path, out_dir])
+        commands.append(cmd)
+
+    for cmd in commands:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=60)
+            if proc.returncode == 0 and any(os.scandir(out_dir)):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def extract_sessions_from_rar(rar_bytes: bytes, rar_password: Optional[str] = None) -> List[Tuple[str, str]]:
+    """Extracts .session, Nicegram tgnet.dat, and StringSession .txt/.json files from a RAR archive."""
+    extracted: List[Tuple[str, str]] = []
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            rar_path = os.path.join(tmp_dir, "archive.rar")
+            out_dir = os.path.join(tmp_dir, "extracted")
+            os.makedirs(out_dir, exist_ok=True)
+            with open(rar_path, "wb") as f:
+                f.write(rar_bytes)
+
+            if not _extract_rar_with_cli(rar_path, out_dir, rar_password=rar_password):
+                logger.warning("Failed to extract RAR archive with available CLI extractors")
+                return []
+
+            all_files: List[str] = []
+            for root_dir, _, filenames in os.walk(out_dir):
+                for fn in sorted(filenames):
+                    full_p = os.path.join(root_dir, fn)
+                    norm_p = full_p.replace("\\", "/")
+                    if "__MACOSX" in norm_p or fn.startswith("._"):
+                        continue
+                    all_files.append(full_p)
+
+            nicegram_dirs = set()
+            for fp in all_files:
+                if os.path.basename(fp).lower() == "tgnet.dat":
+                    try:
+                        from services.nicegram_converter import extract_session_from_nicegram_tgnet
+                        with open(fp, "rb") as f:
+                            s = extract_session_from_nicegram_tgnet(f.read())
+                        if s:
+                            parent_dir = os.path.dirname(fp)
+                            nicegram_dirs.add(parent_dir)
+                            label = os.path.basename(parent_dir) or "Nicegram Account"
+                            extracted.append((label, s))
+                    except Exception as e:
+                        logger.warning(f"Error reading Nicegram tgnet from rar ({fp}): {e}")
+
+            session_stems_by_dir = {}
+            for fp in all_files:
+                if fp.lower().endswith(".session"):
+                    parent_dir = os.path.dirname(fp)
+                    stem = os.path.splitext(os.path.basename(fp))[0].lower()
+                    session_stems_by_dir.setdefault(parent_dir, set()).add(stem)
+
+            for fp in all_files:
+                parent_dir = os.path.dirname(fp)
+                if parent_dir in nicegram_dirs:
+                    continue
+                fn = os.path.basename(fp)
+                lower_fn = fn.lower()
+                if lower_fn.endswith(".session"):
+                    try:
+                        with open(fp, "rb") as f:
+                            s = extract_string_from_session_bytes(f.read())
+                        if s:
+                            extracted.append((fn, s))
+                    except Exception:
+                        pass
+                elif lower_fn.endswith((".txt", ".json")) and lower_fn != "2fa.txt":
+                    if lower_fn.endswith(".json") and os.path.splitext(lower_fn)[0] in session_stems_by_dir.get(parent_dir, set()):
+                        continue
+                    try:
+                        with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                            text = f.read()
+                        sessions = extract_strings_from_text(text)
+                        for idx, s in enumerate(sessions):
+                            label = f"{fn} #{idx+1}" if len(sessions) > 1 else fn
+                            extracted.append((label, s))
+                    except Exception:
+                        pass
+    except Exception as e:
+        logger.warning(f"Error parsing RAR session archive: {e}")
+    return extracted
+
+
 def extract_sessions_from_file(filename: str, file_bytes: bytes, zip_password: Optional[str] = None) -> List[Tuple[str, str]]:
     """Universal parser that extracts list of (source_label, session_string) from any file type."""
     lower = filename.lower()
@@ -357,6 +482,10 @@ def extract_sessions_from_file(filename: str, file_bytes: bytes, zip_password: O
     # 1. ZIP Archive containing sessions (Telethon or Nicegram)
     if lower.endswith('.zip'):
         return extract_sessions_from_zip(file_bytes, zip_password=zip_password)
+
+    # 1b. RAR Archive containing sessions
+    if lower.endswith('.rar') or file_bytes.startswith((b'Rar!\x1a\x07\x00', b'Rar!\x1a\x07\x01\x00')):
+        return extract_sessions_from_rar(file_bytes, rar_password=zip_password)
 
     # 2. Nicegram binary session (tgnet.dat)
     if lower.endswith('tgnet.dat') or lower.endswith('.dat'):
