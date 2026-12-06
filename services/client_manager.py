@@ -157,6 +157,40 @@ class ClientManager:
             elapsed += step
 
     MAX_PARALLEL_WORKERS = max(1, int(os.getenv("MAX_PARALLEL_WORKERS", "60") or "60"))
+    MAX_ACTIVE_CLIENTS = max(20, int(os.getenv("MAX_ACTIVE_CLIENTS", "150") or "150"))
+
+    async def _register_active_client(self, account_id: int, client: TelegramClient):
+        """Stores a connected client with LRU eviction so total open sockets never exceed OS/selector limits."""
+        old_same = self._active_clients.pop(account_id, None)
+        if old_same and old_same is not client:
+            try:
+                await old_same.disconnect()
+            except Exception:
+                pass
+        self._active_clients[account_id] = client
+
+        # Evict oldest idle clients if pool exceeds MAX_ACTIVE_CLIENTS (DB is_active stays True; auto-reconnects on demand)
+        while len(self._active_clients) > self.MAX_ACTIVE_CLIENTS:
+            oldest_id = next(iter(self._active_clients))
+            if oldest_id == account_id:
+                break
+            evicted = self._active_clients.pop(oldest_id, None)
+            if evicted:
+                try:
+                    await evicted.disconnect()
+                except Exception:
+                    pass
+
+    async def _release_transient_client(self, account_id: int, was_connected: bool):
+        """Disconnects a client that was only opened temporarily during a large bulk scan (keeps DB status intact)."""
+        if was_connected:
+            return
+        cl = self._active_clients.pop(account_id, None)
+        if cl:
+            try:
+                await cl.disconnect()
+            except Exception:
+                pass
 
     async def _run_parallel_bulk(
         self,
@@ -538,7 +572,7 @@ class ClientManager:
                     "message": "Sesi akun ini telah mati/ter-revoke oleh Telegram dan telah otomatis dihapus dari daftar akun."
                 }
 
-            self._active_clients[account_id] = client
+            await self._register_active_client(account_id, client)
             await TelegramAccountModel.update_status(account_id, True)
             return {"status": "success", "message": "Account connected successfully", "is_active": True}
         except Exception as e:
@@ -606,53 +640,68 @@ class ClientManager:
         connected_accounts = []
         failed_accounts = []
         api_id, api_hash = self._get_credentials()
+        sem = asyncio.Semaphore(self.MAX_PARALLEL_WORKERS)
+        release_after = len(offline_targets) > self.MAX_ACTIVE_CLIENTS
 
         async def _connect_single(acc):
-            if self._is_cancelled(op_id):
-                return
-            acc_id = acc["id"]
-            phone = acc.get("phone_number") or ""
-            name = acc.get("display_name") or phone or f"Akun #{acc_id}"
-            try:
-                session_str = encryption_service.decrypt(acc["session_string"])
-                client = TelegramClient(StringSession(session_str), api_id, api_hash)
-                await client.connect()
-
-                if await client.is_user_authorized():
-                    me = await client.get_me()
-                    if me:
-                        self._active_clients[acc_id] = client
-                        await TelegramAccountModel.update_status(acc_id, True)
-                        new_name = f"{me.first_name or ''} {me.last_name or ''}".strip()
-                        if new_name and new_name != acc.get("display_name"):
-                            await TelegramAccountModel.update_display_name(acc_id, new_name)
-                        connected_accounts.append({
-                            "id": acc_id,
-                            "name": new_name or name,
-                            "phone": phone
-                        })
-                        return
-
-                # Sesi mati / tidak authorized
+            async with sem:
+                if self._is_cancelled(op_id):
+                    return
+                acc_id = acc["id"]
+                phone = acc.get("phone_number") or ""
+                name = acc.get("display_name") or phone or f"Akun #{acc_id}"
+                client = None
                 try:
-                    await client.disconnect()
-                except Exception:
-                    pass
-                await TelegramAccountModel.update_status(acc_id, False)
-                failed_accounts.append({
-                    "id": acc_id,
-                    "name": name,
-                    "phone": phone,
-                    "error": "Sesi tidak terotorisasi / kedaluwarsa"
-                })
-            except Exception as e:
-                await TelegramAccountModel.update_status(acc_id, False)
-                failed_accounts.append({
-                    "id": acc_id,
-                    "name": name,
-                    "phone": phone,
-                    "error": str(e)
-                })
+                    session_str = encryption_service.decrypt(acc["session_string"])
+                    client = TelegramClient(StringSession(session_str), api_id, api_hash)
+                    await asyncio.wait_for(client.connect(), timeout=15)
+
+                    if await asyncio.wait_for(client.is_user_authorized(), timeout=10):
+                        me = await asyncio.wait_for(client.get_me(), timeout=10)
+                        if me:
+                            await TelegramAccountModel.update_status(acc_id, True)
+                            new_name = f"{me.first_name or ''} {me.last_name or ''}".strip()
+                            if new_name and new_name != acc.get("display_name"):
+                                await TelegramAccountModel.update_display_name(acc_id, new_name)
+                            if release_after:
+                                try:
+                                    await client.disconnect()
+                                except Exception:
+                                    pass
+                            else:
+                                await self._register_active_client(acc_id, client)
+                            connected_accounts.append({
+                                "id": acc_id,
+                                "name": new_name or name,
+                                "phone": phone
+                            })
+                            return
+
+                    # Sesi mati / tidak authorized
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+                    await TelegramAccountModel.update_status(acc_id, False)
+                    failed_accounts.append({
+                        "id": acc_id,
+                        "name": name,
+                        "phone": phone,
+                        "error": "Sesi tidak terotorisasi / kedaluwarsa"
+                    })
+                except Exception as e:
+                    if client:
+                        try:
+                            await client.disconnect()
+                        except Exception:
+                            pass
+                    await TelegramAccountModel.update_status(acc_id, False)
+                    failed_accounts.append({
+                        "id": acc_id,
+                        "name": name,
+                        "phone": phone,
+                        "error": str(e)
+                    })
 
         try:
             await asyncio.gather(*(_connect_single(acc) for acc in offline_targets))
@@ -768,58 +817,65 @@ class ClientManager:
 
         offline_accounts = []
         online_accounts = []
+        sem = asyncio.Semaphore(self.MAX_PARALLEL_WORKERS)
+        release_after = len(accounts) > self.MAX_ACTIVE_CLIENTS
 
         async def verify_account(acc):
-            acc_id = acc["id"]
-            phone = acc.get("phone_number") or ""
-            name = acc.get("display_name") or phone or f"Akun #{acc_id}"
-            is_valid = False
-            client = self._active_clients.get(acc_id)
+            async with sem:
+                acc_id = acc["id"]
+                phone = acc.get("phone_number") or ""
+                name = acc.get("display_name") or phone or f"Akun #{acc_id}"
+                is_valid = False
+                client = self._active_clients.get(acc_id)
+                was_connected = bool(client and client.is_connected())
 
-            try:
-                if not client or not client.is_connected():
-                    api_id, api_hash = self._get_credentials()
-                    session_str = encryption_service.decrypt(acc["session_string"])
-                    client = TelegramClient(StringSession(session_str), api_id, api_hash)
-                    await client.connect()
+                try:
+                    if not was_connected:
+                        api_id, api_hash = self._get_credentials()
+                        session_str = encryption_service.decrypt(acc["session_string"])
+                        client = TelegramClient(StringSession(session_str), api_id, api_hash)
+                        await asyncio.wait_for(client.connect(), timeout=15)
 
-                if await client.is_user_authorized():
-                    me = await client.get_me()
-                    if me:
-                        is_valid = True
-                        self._active_clients[acc_id] = client
-                        await TelegramAccountModel.update_status(acc_id, True)
-                        new_name = f"{me.first_name or ''} {me.last_name or ''}".strip()
-                        if new_name and new_name != acc.get("display_name"):
-                            await TelegramAccountModel.update_display_name(acc_id, new_name)
-                else:
+                    if await asyncio.wait_for(client.is_user_authorized(), timeout=10):
+                        me = await asyncio.wait_for(client.get_me(), timeout=10)
+                        if me:
+                            is_valid = True
+                            await TelegramAccountModel.update_status(acc_id, True)
+                            new_name = f"{me.first_name or ''} {me.last_name or ''}".strip()
+                            if new_name and new_name != acc.get("display_name"):
+                                await TelegramAccountModel.update_display_name(acc_id, new_name)
+                            if not release_after:
+                                await self._register_active_client(acc_id, client)
+                    else:
+                        is_valid = False
+                except (AuthKeyUnregisteredError, UserDeactivatedError, UserDeactivatedBanError, SessionRevokedError):
                     is_valid = False
-            except (AuthKeyUnregisteredError, UserDeactivatedError, UserDeactivatedBanError, SessionRevokedError):
-                is_valid = False
-            except Exception as e:
-                # Connection error, timeout, or temporary network glitch
-                is_valid = False
-            finally:
-                if not is_valid and client:
-                    try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
+                except Exception as e:
+                    # Connection error, timeout, or temporary network glitch
+                    is_valid = False
+                finally:
+                    if client and (not is_valid or (release_after and not was_connected)):
+                        try:
+                            await client.disconnect()
+                        except Exception:
+                            pass
+                        if not is_valid:
+                            self._active_clients.pop(acc_id, None)
 
-            if not is_valid:
-                # Update status to offline in database, DO NOT DELETE
-                await TelegramAccountModel.update_status(acc_id, False)
-                offline_accounts.append({
-                    "id": acc_id,
-                    "name": name,
-                    "phone": phone
-                })
-            else:
-                online_accounts.append({
-                    "id": acc_id,
-                    "name": name,
-                    "phone": phone
-                })
+                if not is_valid:
+                    # Update status to offline in database, DO NOT DELETE
+                    await TelegramAccountModel.update_status(acc_id, False)
+                    offline_accounts.append({
+                        "id": acc_id,
+                        "name": name,
+                        "phone": phone
+                    })
+                else:
+                    online_accounts.append({
+                        "id": acc_id,
+                        "name": name,
+                        "phone": phone
+                    })
 
         await asyncio.gather(*(verify_account(acc) for acc in accounts))
 
@@ -858,57 +914,61 @@ class ClientManager:
         deleted_accounts = []
         alive_accounts = []
         api_id, api_hash = self._get_credentials()
+        sem = asyncio.Semaphore(self.MAX_PARALLEL_WORKERS)
+        release_after = len(accounts) > self.MAX_ACTIVE_CLIENTS
 
         async def check_and_clean_single(acc):
-            acc_id = acc["id"]
-            phone = acc.get("phone_number") or ""
-            name = acc.get("display_name") or phone or f"Akun #{acc_id}"
-            client = self._active_clients.get(acc_id)
-            is_dead = False
-            dead_reason = ""
+            async with sem:
+                acc_id = acc["id"]
+                phone = acc.get("phone_number") or ""
+                name = acc.get("display_name") or phone or f"Akun #{acc_id}"
+                client = self._active_clients.get(acc_id)
+                was_connected = bool(client and client.is_connected())
+                is_dead = False
+                dead_reason = ""
 
-            try:
-                if not client or not client.is_connected():
-                    session_str = encryption_service.decrypt(acc["session_string"])
-                    client = TelegramClient(StringSession(session_str), api_id, api_hash)
-                    await client.connect()
+                try:
+                    if not was_connected:
+                        session_str = encryption_service.decrypt(acc["session_string"])
+                        client = TelegramClient(StringSession(session_str), api_id, api_hash)
+                        await asyncio.wait_for(client.connect(), timeout=15)
 
-                if not await client.is_user_authorized():
-                    is_dead = True
-                    dead_reason = "Sesi tidak terotorisasi / kedaluwarsa"
-                else:
-                    me = await client.get_me()
-                    if not me:
+                    if not await asyncio.wait_for(client.is_user_authorized(), timeout=10):
                         is_dead = True
-                        dead_reason = "GetMe gagal / kosong"
+                        dead_reason = "Sesi tidak terotorisasi / kedaluwarsa"
                     else:
-                        self._active_clients[acc_id] = client
-                        await TelegramAccountModel.update_status(acc_id, True)
-                        alive_accounts.append({"id": acc_id, "name": name, "phone": phone})
-            except Exception as e:
-                if is_session_dead_or_revoked(e):
-                    is_dead = True
-                    dead_reason = str(e)
-                else:
-                    # Temporary network error or timeout - do not delete, just update offline
-                    await TelegramAccountModel.update_status(acc_id, False)
-            finally:
-                if is_dead or acc_id not in self._active_clients:
-                    if client:
+                        me = await asyncio.wait_for(client.get_me(), timeout=10)
+                        if not me:
+                            is_dead = True
+                            dead_reason = "GetMe gagal / kosong"
+                        else:
+                            await TelegramAccountModel.update_status(acc_id, True)
+                            if not release_after:
+                                await self._register_active_client(acc_id, client)
+                            alive_accounts.append({"id": acc_id, "name": name, "phone": phone})
+                except Exception as e:
+                    if is_session_dead_or_revoked(e):
+                        is_dead = True
+                        dead_reason = str(e)
+                    else:
+                        # Temporary network error or timeout - do not delete, just update offline
+                        await TelegramAccountModel.update_status(acc_id, False)
+                finally:
+                    if client and (is_dead or (release_after and not was_connected) or acc_id not in self._active_clients):
                         try:
                             await client.disconnect()
                         except Exception:
                             pass
 
-            if is_dead:
-                self._active_clients.pop(acc_id, None)
-                await TelegramAccountModel.delete(acc_id, user_id)
-                deleted_accounts.append({
-                    "id": acc_id,
-                    "name": name,
-                    "phone": phone,
-                    "reason": dead_reason
-                })
+                if is_dead:
+                    self._active_clients.pop(acc_id, None)
+                    await TelegramAccountModel.delete(acc_id, user_id)
+                    deleted_accounts.append({
+                        "id": acc_id,
+                        "name": name,
+                        "phone": phone,
+                        "reason": dead_reason
+                    })
 
         await asyncio.gather(*(check_and_clean_single(acc) for acc in accounts))
 
@@ -1883,19 +1943,25 @@ class ClientManager:
             return []
 
         count_desc = f"{len(accounts)} Akun Terfilter" if account_ids is not None else f"Semua Akun ({len(accounts)})"
+        release_after = len(accounts) > self.MAX_ACTIVE_CLIENTS
 
         async def _worker(idx: int, acc: dict, op_id: str) -> dict:
             acc_id = acc["id"]
             acc_name = acc.get("display_name") or acc.get("phone_number") or f"Akun #{acc_id}"
-            health = await self.check_account_health(acc_id, user_id)
-            return {
-                "account_id": acc_id,
-                "name": acc_name,
-                "phone": acc.get("phone_number"),
-                "status": health["status"],
-                "badge": health.get("badge", health["status"]),
-                "message": health["message"]
-            }
+            was_connected = bool(self._active_clients.get(acc_id) and self._active_clients[acc_id].is_connected())
+            try:
+                health = await self.check_account_health(acc_id, user_id)
+                return {
+                    "account_id": acc_id,
+                    "name": acc_name,
+                    "phone": acc.get("phone_number"),
+                    "status": health["status"],
+                    "badge": health.get("badge", health["status"]),
+                    "message": health["message"]
+                }
+            finally:
+                if release_after:
+                    await self._release_transient_client(acc_id, was_connected)
 
         def _cancel_row(idx: int, acc: dict) -> dict:
             return {
@@ -2465,21 +2531,27 @@ class ClientManager:
             return []
 
         count_desc = f"{len(accounts)} Akun Terfilter" if account_ids is not None else f"Semua Akun ({len(accounts)})"
+        release_after = len(accounts) > self.MAX_ACTIVE_CLIENTS
 
         async def _worker(idx: int, acc: dict, op_id: str) -> dict:
             acc_id = acc["id"]
             acc_name = acc.get("display_name") or acc.get("phone_number") or f"Akun #{acc_id}"
-            res = await self.check_account_email(acc_id, user_id)
-            return {
-                "account_id": acc_id,
-                "name": acc_name,
-                "phone": acc.get("phone_number"),
-                "has_email": res.get("has_email"),
-                "email_address": res.get("email_address"),
-                "email_status": res.get("email_status"),
-                "status": res.get("status"),
-                "message": res.get("message"),
-            }
+            was_connected = bool(self._active_clients.get(acc_id) and self._active_clients[acc_id].is_connected())
+            try:
+                res = await self.check_account_email(acc_id, user_id)
+                return {
+                    "account_id": acc_id,
+                    "name": acc_name,
+                    "phone": acc.get("phone_number"),
+                    "has_email": res.get("has_email"),
+                    "email_address": res.get("email_address"),
+                    "email_status": res.get("email_status"),
+                    "status": res.get("status"),
+                    "message": res.get("message"),
+                }
+            finally:
+                if release_after:
+                    await self._release_transient_client(acc_id, was_connected)
 
         def _cancel_row(idx: int, acc: dict) -> dict:
             return {
@@ -2632,31 +2704,37 @@ class ClientManager:
             return []
 
         count_desc = f"{len(accounts)} Akun Terfilter" if account_ids is not None else f"Semua Akun ({len(accounts)})"
+        release_after = len(accounts) > self.MAX_ACTIVE_CLIENTS
 
         async def _worker(idx: int, acc: dict, op_id: str) -> dict:
             acc_id = acc["id"]
             acc_name = acc.get("display_name") or acc.get("phone_number") or f"Akun #{acc_id}"
-            res = await self.check_account_2fa(
-                acc_id,
-                user_id,
-                custom_passwords=custom_passwords,
-                include_defaults=include_defaults,
-            )
-            return {
-                "account_id": acc_id,
-                "name": acc_name,
-                "phone": acc.get("phone_number"),
-                "has_2fa": res.get("has_2fa"),
-                "twofa_password": res.get("twofa_password"),
-                "twofa_status": res.get("twofa_status"),
-                "twofa_reset_until": res.get("twofa_reset_until"),
-                "hint": res.get("hint"),
-                "has_email": res.get("has_email"),
-                "email_address": res.get("email_address"),
-                "email_status": res.get("email_status"),
-                "status": res.get("status"),
-                "message": res.get("message")
-            }
+            was_connected = bool(self._active_clients.get(acc_id) and self._active_clients[acc_id].is_connected())
+            try:
+                res = await self.check_account_2fa(
+                    acc_id,
+                    user_id,
+                    custom_passwords=custom_passwords,
+                    include_defaults=include_defaults,
+                )
+                return {
+                    "account_id": acc_id,
+                    "name": acc_name,
+                    "phone": acc.get("phone_number"),
+                    "has_2fa": res.get("has_2fa"),
+                    "twofa_password": res.get("twofa_password"),
+                    "twofa_status": res.get("twofa_status"),
+                    "twofa_reset_until": res.get("twofa_reset_until"),
+                    "hint": res.get("hint"),
+                    "has_email": res.get("has_email"),
+                    "email_address": res.get("email_address"),
+                    "email_status": res.get("email_status"),
+                    "status": res.get("status"),
+                    "message": res.get("message")
+                }
+            finally:
+                if release_after:
+                    await self._release_transient_client(acc_id, was_connected)
 
         def _cancel_row(idx: int, acc: dict) -> dict:
             return {

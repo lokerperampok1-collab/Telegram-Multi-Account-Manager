@@ -71,5 +71,17 @@ async def health():
     }
 
 if __name__ == "__main__":
+    import asyncio
+    import sys
     import uvicorn
-    uvicorn.run("main:app", host=settings.HOST, port=settings.PORT, reload=settings.DEBUG)
+
+    use_reload = settings.DEBUG
+    if sys.platform == "win32":
+        # On Windows, uvicorn reload=True forces SelectorEventLoop (hard limit 512 sockets -> ValueError: too many file descriptors in select()).
+        # Use ProactorEventLoop (IOCP) unless ENABLE_RELOAD=true is explicitly requested.
+        enable_win_reload = os.getenv("ENABLE_RELOAD", "false").lower() in ("true", "1", "yes")
+        use_reload = use_reload and enable_win_reload
+        if not use_reload:
+            asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
+    uvicorn.run("main:app", host=settings.HOST, port=settings.PORT, reload=use_reload)
